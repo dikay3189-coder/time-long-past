@@ -1,0 +1,54 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; form-action 'none'; base-uri 'none'"><title>Time Long Past</title>
+<style>*{box-sizing:border-box}body{margin:0;display:grid;align-items:center;justify-items:center;min-height:100dvh;color:#233962;background:radial-gradient(#fff7 1px,transparent 1px) 0 0/10px 10px,linear-gradient(155deg,#70a2ec,#d7e7ff 48%,#ffe5ef 78%,#ffffca);font:15px/1.7 sans-serif;padding:16px}form{width:min(470px,100%);min-width:0;background:#fffcf7df;border:1px solid white;border-radius:18px;box-shadow:0 24px 72px #414c882d;padding:clamp(17px,5vw,38px)}h1{font:italic bold clamp(32px,8vw,52px) Georgia;letter-spacing:-2px;margin:0;text-align:center}p{text-align:center}input,button,a{display:block;width:100%;border-radius:9px;padding:12px;font:inherit;border:1px solid #abc1dc;margin:6px 0 15px;color:inherit}button,a{background:linear-gradient(#618fec,#3559ae);color:white;cursor:pointer;text-align:center;text-decoration:none}a{background:#39755e}output{display:block;overflow-wrap:anywhere;color:#904562}small{display:block;color:#476087}button:disabled{opacity:.6}[hidden]{display:none}</style></head><body><form><h1>Time Long Past</h1><p>也曾有甘美的夜梦，在逝水华年。</p><label>6 位数字密码<input inputmode=numeric maxlength=6 pattern=[0-9]{6} type="password" required name="pass" autocomplete="current-password"></label><button>打开信箱　→</button><output role="status"></output></form><script>const enc=new TextEncoder(),dec=new TextDecoder();
+async function derive(p,salt){
+const raw=await crypto.subtle.importKey("raw",enc.encode(p),"PBKDF2",false,["deriveKey"])
+return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:750000,hash:"SHA-256"},raw,{name:"AES-GCM",length:256},false,["encrypt","decrypt"])
+}
+async function seal(k,bytes,id){
+let iv=crypto.getRandomValues(new Uint8Array(12))
+return new Uint8Array(await new Blob([iv,await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:enc.encode(id)},k,bytes)]).arrayBuffer())
+}
+async function openBox(k,bytes,id){
+return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:enc.encode(id)},k,bytes.slice(12)))
+}
+function login(salt){
+const form=document.querySelector('form'),status=document.querySelector('output')
+form.onsubmit=async e=>{
+ e.preventDefault();let k,html,files,cache=new Map(),busy=0
+ form.querySelector('button').disabled=true
+ try{
+ status.textContent='正在打开信箱…'
+ const fragment=location.hash.slice(1)
+ if(!/^[0-9a-f]{48}$/.test(fragment))throw Error('请使用打包时保存的完整专属链接，包含 # 后面的部分。')
+ k=await derive(fragment+'.'+form.elements.pass.value,Uint8Array.from(salt))
+ const pull=async id=>{let r=await fetch('./'+id+'.bin',{credentials:'omit'});if(!r.ok)throw Error('文件缺失，请检查部署目录');return openBox(k,new Uint8Array(await r.arrayBuffer()),id)}
+ ;({html,files}=JSON.parse(dec.decode(await pull('book'))))
+ const prefix='tlp:'+salt.slice(0,10).join('-')+':',values={},versions={}
+ for(let id of ['','stars','.song','.level']){
+ const name='us.mj.77a5df17.v1'+id
+ try{let s=localStorage.getItem(prefix+name);if(s)values[name]=dec.decode(await openBox(k,Uint8Array.from(JSON.parse(s)),name))}catch(err){throw Error('本机记录无法读取，请换用普通浏览窗口，并保留原浏览器数据。')}
+ }
+ const store={getItem:n=>values[n]??null,setItem(n,v){values[n]=v;const ver=versions[n]=(versions[n]||0)+1;busy++
+ seal(k,enc.encode(v),n).then(bytes=>{if(ver===versions[n])localStorage.setItem(prefix+n,JSON.stringify([...bytes]))}).catch(()=>{document.querySelector('#warn').hidden=false}).finally(()=>busy--)}}
+ const get=async id=>{
+ const [name,pos,size]=files[id]
+ if(!cache.has(name))cache.set(name,pull(name).catch(e=>{cache.delete(name);throw e}))
+ const blob=await cache.get(name)
+ if(cache.size>4)cache.delete(cache.keys().next().value)
+ return URL.createObjectURL(new Blob([blob.subarray(pos,pos+size)],{type:id==='song'?'audio/mpeg':id[0]==='a'?'audio/wav':id[0]==='v'?'video/mp4':'image/jpeg'}))
+ }
+ window.vault={get,store}
+ form.reset()
+ const doc=new DOMParser().parseFromString(html,'text/html')
+ const style=document.createElement('style');style.textContent=doc.querySelector('style').textContent;document.head.replaceChildren(style)
+ document.title='追忆似水年华'
+ const code=doc.body.querySelector('script:not([type])');if(!code)throw Error('网页版本不匹配')
+ const script=document.createElement('script');script.textContent=code.textContent;code.remove()
+ document.body.replaceChildren(...doc.body.childNodes)
+ document.body.append(script)
+ window.addEventListener('beforeunload',ev=>{if(busy){ev.preventDefault();ev.returnValue=''}})
+ window.addEventListener('pageshow',ev=>{if(ev.persisted)location.reload()})
+ }catch(err){status.textContent=err.name==='OperationError'?'密码不正确，或文件未完整上传。请重试。':err.message;form.querySelector('button').disabled=false}
+}
+}
+login([57,172,192,40,145,167,101,21,102,28,49,101,70,59,131,66])</script></body></html>
