@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; form-action 'none'; base-uri 'none'"><title>Time Long Past</title>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self' https://hshnwnvzbutxahopyyph.supabase.co; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; form-action 'none'; base-uri 'none'"><title>Time Long Past</title>
 <style>*{box-sizing:border-box}body{margin:0;display:grid;align-items:center;justify-items:center;min-height:100dvh;color:#233962;background:radial-gradient(#fff7 1px,transparent 1px) 0 0/10px 10px,linear-gradient(155deg,#70a2ec,#d7e7ff 48%,#ffe5ef 78%,#ffffca);font:15px/1.7 sans-serif;padding:16px}form{width:min(470px,100%);min-width:0;background:#fffcf7df;border:1px solid white;border-radius:18px;box-shadow:0 24px 72px #414c882d;padding:clamp(17px,5vw,38px)}h1{font:italic bold clamp(32px,8vw,52px) Georgia;letter-spacing:-2px;margin:0;text-align:center}p{text-align:center}input,button,a{display:block;width:100%;border-radius:9px;padding:12px;font:inherit;border:1px solid #abc1dc;margin:6px 0 15px;color:inherit}button,a{background:linear-gradient(#618fec,#3559ae);color:white;cursor:pointer;text-align:center;text-decoration:none}a{background:#39755e}output{display:block;overflow-wrap:anywhere;color:#904562}small{display:block;color:#476087}button:disabled{opacity:.6}[hidden]{display:none}</style></head><body><form><h1>Time Long Past</h1><p>也曾有甘美的夜梦，在逝水华年。</p><label>6 位数字密码<input inputmode=numeric maxlength=6 pattern=[0-9]{6} type="password" required name="pass" autocomplete="current-password"></label><button>打开信箱　→</button><output role="status"></output></form><script>const enc=new TextEncoder(),dec=new TextDecoder();
 async function derive(p,salt){
 const raw=await crypto.subtle.importKey("raw",enc.encode(p),"PBKDF2",false,["deriveKey"])
@@ -11,6 +11,192 @@ return new Uint8Array(await new Blob([iv,await crypto.subtle.encrypt({name:"AES-
 async function openBox(k,bytes,id){
 return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:enc.encode(id)},k,bytes.slice(12)))
 }
+function combine(local,remote,revision){
+ const map=new Map(remote.map(n=>[n.id,n]))
+ let change=false,conflict=false
+ for(const n of local){
+  const other=map.get(n.id)
+  if(other&&n.text===other.text&&!!n.trash===!!other.trash)continue
+  if(other&&n.rev&&!n.pending&&n.rev<=other.rev)continue
+  let m={...n,rev:revision,pending:false}
+  if(other&&n.rev!==other.rev){
+   if(n.trash)continue
+   conflict=true
+   m.id=n.id+'-copy-'+n.updated
+   if(map.get(m.id)?.text===m.text)continue
+   if(map.has(m.id))m.id=crypto.randomUUID()
+   m.text='【另一份修改】\n'+m.text
+  }
+  map.set(m.id,m);change=true
+ }
+ return {list:[...map.values()].sort((a,b)=>b.updated-a.updated),change,conflict}
+}
+function cloud(k,prefix,store){
+ const url='https://hshnwnvzbutxahopyyph.supabase.co',apikey='sb_publishable_ti6qCgK2L3zmNLP2wZijww_UwkkuIov'
+ const docid='memo-'+prefix.split(':')[1],sessionKey=prefix+'sync-v1'
+ let session=null,active=false,version=0,delay,again=false,last='',notice='',owner='',trash=false
+ const el=id=>document.getElementById(id)
+ const show=t=>{last=t;if(el('cloudState'))el('cloudState').textContent=t+notice}
+ const to64=bytes=>{let s='';for(let i=0;i<bytes.length;i+=16384)s+=String.fromCharCode(...bytes.subarray(i,i+16384));return btoa(s)}
+ const encrypt=async(data,id)=>to64(await seal(k,enc.encode(JSON.stringify(data)),id))
+ const decrypt=async(data,id)=>JSON.parse(dec.decode(await openBox(k,Uint8Array.from(atob(data),c=>c.charCodeAt(0)),id)))
+ async function api(path,data,token){
+  let headers={apikey,'Content-Type':'application/json'}
+  if(token)headers.Authorization='Bearer '+token
+  const r=await fetch(url+path,{method:data?'POST':'GET',headers,body:data?JSON.stringify(data):undefined,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',signal:AbortSignal.timeout(25000)})
+  if(!r.ok)throw Object.assign(Error(),{status:r.status})
+  return r.status===201||r.status===204?null:r.json()
+ }
+ async function auth(type,data){
+  const a=await api('/auth/v1/token?grant_type='+type,data)
+  if(!a.user?.id||!a.access_token||!a.refresh_token)throw Error()
+  if(owner&&owner!==a.user.id)throw Error('account')
+  const binding=sessionKey+'-owner'
+  const previous=localStorage.getItem(binding)
+  if(previous&&await decrypt(previous,binding)!==a.user.id)throw Error('account')
+  if(!previous)localStorage.setItem(binding,await encrypt(a.user.id,binding))
+  owner=a.user.id
+  session={uid:owner,email:a.user.email,token:a.access_token,refresh:a.refresh_token,expires:Date.now()+a.expires_in*1000}
+  try{localStorage.setItem(sessionKey,await encrypt(session,sessionKey))}catch{notice=' · 下次需重新登录'}
+ }
+ function schedule(){
+  version++;clearTimeout(delay)
+  if(session){show('有修改，等待同步');delay=setTimeout(run,1800)}
+ }
+ function refreshList(){
+  if(!el('cloudState'))return
+  let m=notes.find(n=>n.id===current),t=$('textarea')
+  if(current&&(!m||m.trash)){current=null;memo();return}
+  if(m&&t.value!==m.text){t.value=m.text;el('stamp').textContent=when(m)}
+  rows()
+ }
+ async function run(){
+  if(!session)return
+  if(active){again=true;return}
+  active=true
+  let refreshing=false
+  try{
+   if(navigator.onLine===false){show('离线 · 联网后重试');return}
+   show('正在同步…')
+   if(session.expires<Date.now()+90000){
+    refreshing=true
+    await auth('refresh_token',{refresh_token:session.refresh})
+    refreshing=false
+   }
+   const table='/rest/v1/memory_notes',uid=session.uid
+   const [row]=await api(table+'?select=revision,ciphertext&owner_id=eq.'+uid+'&note_id=eq.'+docid+'&order=revision.desc&limit=1',null,session.token)
+   let rev=row?.revision||0
+   const tag=i=>docid+':'+uid+':'+i
+   const remote=row?await decrypt(row.ciphertext,tag(rev)):[]
+   if(!Array.isArray(remote))throw Error()
+   const v=version
+   const {list,change,conflict}=combine(notes,remote,rev+1)
+   if(change){
+    const ciphertext=await encrypt(list,tag(rev+1))
+    if(v!==version)return
+    await api(table,{note_id:docid,owner_id:uid,revision:rev+1,ciphertext},session.token)
+   }
+   if(v!==version){
+    if(change)for(let n of notes){let sent=list.find(x=>x.id===n.id);if(sent?.rev===rev+1&&sent.rev> (n.rev||0))n.rev=sent.rev}
+    again=true;return
+   }
+   if(JSON.stringify(notes)!==JSON.stringify(list)){
+    notes=list;store.setItem(key,JSON.stringify(notes));refreshList()
+   }
+   if(conflict)notice=' · 同一条有不同修改，已保留副本'
+   show('已同步 · '+new Date().toLocaleTimeString('zh-CN',{hour12:false}))
+  }catch(e){
+   if(e.status===409){show('另一台设备刚更新，正在合并…');setTimeout(run,1200)}
+   else if((refreshing&&e.status===400)||e.status===401){
+    session=null;show('登录已失效或项目密钥无效，请重新登录');panel()
+   }else if(e.name==='OperationError')show('无法解密云端记录，已暂停本次同步')
+   else show('未同步 · '+(e.status?'请检查数据库设置（'+e.status+'）':'请检查网络')+'，稍后自动重试')
+  }finally{active=false;if(again){again=false;setTimeout(run,800)}}
+ }
+ function panel(){
+  const box=el('cloudBox');if(!box)return
+  box.innerHTML='<div class="bar blue">☁　云端来信 · 备忘录同步</div><div class="pad"><div id="cloudState" role="status"></div>'+
+  (session?'<small id="who"></small><div class="tools"><button id="pushNow">立即同步</button><button id="leaveCloud">退出同步</button></div>':
+  '<details><summary style="cursor:pointer">登录同步账号 ▾</summary><p>登录后将自动合并本机和云端的备忘录。仅在自己的设备登录，浏览器会记住登录状态。</p><form id="cloudForm"><input type="email" required autocomplete="username" aria-label="同步邮箱" placeholder="同步账号邮箱"><input required type="password" autocomplete="current-password" aria-label="同步密码" placeholder="同步账号密码（非六位密码）"><button>登录并同步</button></form></details>')+'</div>'
+  show(last||'仅保存在本机 · 尚未登录')
+  if(session){
+   el('who').textContent=session.email
+   el('pushNow').onclick=run
+   el('leaveCloud').onclick=async()=>{
+    if(active)return show('请等本次同步结束后再退出')
+    if(!confirm('退出后本机仍保留加密笔记，未同步的修改只在本机。继续吗？'))return
+    try{localStorage.removeItem(sessionKey)}catch{return show('无法清除登录状态')}
+    let old=session;session=null;notice='';show('已退出 · 仅保存在本机');panel()
+    api('/auth/v1/logout?scope=local',{},old.token).catch(()=>{})
+   }
+  }else el('cloudForm').onsubmit=async e=>{
+   e.preventDefault();if(active)return
+   const [email,password,b]=e.target.elements
+   active=true;b.disabled=true;show('正在登录…')
+   try{
+    await auth('password',{email:email.value.trim(),password:password.value})
+    password.value='';panel()
+   }catch(e){show(e.message==='account'?'请使用本机首次绑定的同步账号':e.status===400?'请检查同步邮箱和密码':e.status?'登录失败（'+e.status+'），请检查项目配置':'无法连接，请检查网络')}
+   finally{active=false;b.disabled=false}
+   if(session)run()
+  }
+ }
+ const oldMemo=memo,oldPersist=persist,oldRows=rows,oldMerge=merge
+ let editing=null
+ persist=function(){
+  if(editing){const n=notes.find(x=>x.id===current);if(n){n.rev=editing.rev||0;n.pending=true}}
+  oldPersist();schedule()
+ }
+ merge=function(a){
+  const before=new Map(notes.map(n=>[n.id,n]))
+  oldMerge(a)
+  for(let n of notes)if(n!==before.get(n.id)){n.rev=before.get(n.id)?.rev||0;n.pending=true}
+ }
+ rows=function(){
+  const all=notes
+  try{notes=all.filter(n=>!n.trash);oldRows()}finally{notes=all}
+  const bin=el('recycle');if(!bin)return
+  bin.replaceChildren()
+  const deleted=all.filter(n=>n.trash)
+  if(!deleted.length)return
+  const details=document.createElement('details')
+  details.open=trash;details.ontoggle=()=>{if(details.isConnected)trash=details.open}
+  details.innerHTML='<summary>回收站（'+deleted.length+'）</summary>'
+  for(const n of deleted){
+   const b=document.createElement('button');b.textContent='恢复 · '+n.text.slice(0,24)
+   b.onclick=()=>{n.trash=false;n.pending=true;n.updated=Date.now();current=n.id;persist();memo()}
+   details.append(b)
+  }
+  bin.append(details)
+ }
+ memo=function(){
+  if(notes.find(n=>n.id===current)?.trash)current=null
+  oldMemo()
+  const t=$('textarea'),edit=t.oninput
+  t.oninput=e=>{editing=notes.find(n=>n.id===current)||{};try{edit(e)}finally{editing=null}}
+  el('linker').replaceChildren()
+  const remove=document.createElement('button');remove.textContent='移入回收站'
+  remove.onclick=()=>{
+   let n=notes.find(n=>n.id===current);if(!n||!confirm('将这一页移入回收站？以后可以恢复。'))return
+   n.trash=true;n.pending=true;n.updated=Date.now();current=null;persist();memo()
+  }
+  el('status').after(remove)
+  $('.rows').insertAdjacentHTML('afterend','<div id="recycle"></div>')
+  main.firstElementChild.insertAdjacentHTML('afterend','<section id="cloudBox" style="margin:12px 0"></section>')
+  panel();rows()
+ }
+ async function init(){
+  try{
+   let data=localStorage.getItem(sessionKey)
+   if(data){session=await decrypt(data,sessionKey);owner=session.uid;panel();run()}
+  }catch{show('无法读取登录状态，请重新登录')}
+  window.addEventListener('online',run)
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)run()})
+  setInterval(()=>{if(!document.hidden&&(el('cloudBox')||notes.some(n=>n.pending)))run()},30000)
+ }
+ init()
+}
+
 function login(salt){
 const form=document.querySelector('form'),status=document.querySelector('output')
 form.onsubmit=async e=>{
@@ -40,15 +226,15 @@ form.onsubmit=async e=>{
  window.vault={get,store}
  form.reset()
  const doc=new DOMParser().parseFromString(html,'text/html')
- const style=document.createElement('style');style.textContent=doc.querySelector('style').textContent;document.head.replaceChildren(style)
+ const style=document.createElement('style');style.textContent=doc.querySelector('style').textContent;document.head.querySelector('style').remove();style.textContent+='#cloudBox input{width:100%;margin:5px 0;padding:9px;font-size:16px}#cloudBox summary,#recycle summary{cursor:pointer}#cloudState{color:#295482;font-size:14px;margin:4px 0}#recycle button,#who{overflow-wrap:anywhere;max-width:100%}';document.head.append(style)
  document.title='追忆似水年华'
  const code=doc.body.querySelector('script:not([type])');if(!code)throw Error('网页版本不匹配')
- const script=document.createElement('script');script.textContent=code.textContent;code.remove()
+ const script=document.createElement('script');script.textContent=code.textContent.replace('仅加密保存在当前浏览器，不会自动跨设备同步。','云端同步只包含备忘录。').replace('输入时自动保存在当前浏览器。','云端同步只包含备忘录。');code.remove()
  document.body.replaceChildren(...doc.body.childNodes)
- document.body.append(script)
+ document.body.append(script);cloud(k,prefix,store)
  window.addEventListener('beforeunload',ev=>{if(busy){ev.preventDefault();ev.returnValue=''}})
  window.addEventListener('pageshow',ev=>{if(ev.persisted)location.reload()})
  }catch(err){status.textContent=err.name==='OperationError'?'密码不正确，或文件未完整上传。请重试。':err.message;form.querySelector('button').disabled=false}
 }
 }
-login([57,172,192,40,145,167,101,21,102,28,49,101,70,59,131,66])</script></body></html>
+login([186,208,221,82,62,251,174,150,111,79,134,96,6,169,193,253])</script></body></html>
